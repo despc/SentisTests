@@ -62,11 +62,58 @@ namespace SentisTests
         private TorchSessionManager _sessionManager;
         private DateTime _autoRunEarliest = DateTime.MaxValue;
 
+        // A patch manager commit also commits every pattern other plugins have registered and not yet committed. Torch
+        // itself commits only once the game is created (GameStateChanged Created: "all important static ctors have
+        // run"). Committed from Init, before that, BlockLimiter's pattern on MyCubeBuilder.SpawnStaticGrid prepared the
+        // method, ran MyCubeBuilder's static constructor before the object builder types were registered (it threw in
+        // MyDefinitionId.Parse, and a failed static constructor stays failed), and the world never loaded (05.12.2026).
+        private static void InstallPatchesWhenGameCreated(ITorchBase torch)
+        {
+            if (torch.GameState >= TorchGameState.Created && torch.GameState < TorchGameState.Unloading)
+            {
+                InstallPatches(torch);
+                return;
+            }
+            TorchGameStateChangedDel handler = null;
+            handler = (game, state) =>
+            {
+                if (state != TorchGameState.Created) return;
+                torch.GameStateChanged -= handler;
+                InstallPatches(torch);
+            };
+            torch.GameStateChanged += handler;
+        }
+
+        private static void InstallPatches(ITorchBase torch)
+        {
+            var patches = torch.Managers.GetManager<PatchManager>();
+            // first: a fatal exception from here on leaves a full dump
+            CrashDump.Install(patches);
+            try
+            {
+                FrameProbe.Install(patches);
+                if (Config?.EventTimerLogs == true && !EventTimer.Installed) EventTimer.Install(patches);
+            }
+            catch (Exception e)
+            {
+                Log.Error(e, "FrameProbe install failed; sim-work metrics disabled");
+            }
+            try
+            {
+                Game.FakeClients.Install(patches);
+                Game.FrameLoad.Install(patches);
+            }
+            catch (Exception e)
+            {
+                Log.Error(e, "FakeClients install failed; replication scenarios disabled");
+            }
+        }
+
         public override void Init(ITorchBase torch)
         {
             TorchInstance = torch;
-            // first: a fatal exception from here on leaves a full dump
-            CrashDump.Install(torch.Managers.GetManager<PatchManager>());
+            // the patches that commit at once (CrashDump, FrameProbe, EventTimer, FakeClients, FrameLoad) wait for the game to be created
+            InstallPatchesWhenGameCreated(torch);
             try
             {
                 _config = Persistent<MainConfig>.Load(Path.Combine(StoragePath, "SentisTests.cfg"));
@@ -378,29 +425,10 @@ namespace SentisTests
                 DeclareRequirements();
                 Log.Info("optional plugins: {0}", Integrations.StatusLine());
 
-                try
-                {
-                    FrameProbe.Install(torch.Managers.GetManager<PatchManager>());
-                    AllocProbe.Init(torch.Managers.GetManager<PatchManager>());
-                    SafeZoneProbe.Init(torch.Managers.GetManager<PatchManager>());
-                    MethodTimerProbe.Init(torch.Managers.GetManager<PatchManager>());
-                    if (Config?.EventTimerLogs == true) EventTimer.Install(torch.Managers.GetManager<PatchManager>());
-                    _patchManager = torch.Managers.GetManager<PatchManager>();
-                }
-                catch (Exception e)
-                {
-                    Log.Error(e, "FrameProbe install failed; sim-work metrics disabled");
-                }
-
-                try
-                {
-                    Game.FakeClients.Install(torch.Managers.GetManager<PatchManager>());
-                    Game.FrameLoad.Install(torch.Managers.GetManager<PatchManager>());
-                }
-                catch (Exception e)
-                {
-                    Log.Error(e, "FakeClients install failed; replication scenarios disabled");
-                }
+                AllocProbe.Init(torch.Managers.GetManager<PatchManager>());
+                SafeZoneProbe.Init(torch.Managers.GetManager<PatchManager>());
+                MethodTimerProbe.Init(torch.Managers.GetManager<PatchManager>());
+                _patchManager = torch.Managers.GetManager<PatchManager>();
 
                 _sessionManager = torch.Managers.GetManager<TorchSessionManager>();
                 if (_sessionManager != null)
